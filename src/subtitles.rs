@@ -67,9 +67,21 @@ pub fn save(video:&Path,lang:&str,items:&[Cue],formats:&[String])->Result<Vec<Pa
     }
     Ok(outputs)
 }
+pub fn save_original(video:&Path,lang:&str,items:&[Cue],formats:&[String],enabled:bool)->Result<Vec<PathBuf>>{
+    if enabled{save(video,lang,items,formats)}else{Ok(Vec::new())}
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn optional_original_and_japanese(){
+        let dir=tempfile::tempdir().unwrap();let video=dir.path().join("Movie.mkv");
+        let items=vec![Cue{start:1.,end:2.,text:"こんにちは".into()}];
+        let form=vec!["srt".into(),"ass".into()];
+        assert!(save_original(&video,"ja",&items,&form,false).unwrap().is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(),0);
+        assert_eq!(save_original(&video,"ja",&items,&form,true).unwrap(),vec![video.with_extension("ja.srt"),video.with_extension("ja.ass")]);
+        assert!(fs::read_to_string(video.with_extension("ja.srt")).unwrap().contains("こんにちは"));
+    }
     #[test]fn names_and_backup(){
         let dir=tempfile::tempdir().unwrap();let video=dir.path().join("Movie.mkv");
         let s=video.with_extension("srt");fs::write(&s,"old").unwrap();

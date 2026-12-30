@@ -4,17 +4,14 @@ use std::{ffi::OsStr,io::Read,path::{Path,PathBuf},process::{Child,Command,Stdio
 use tinyasr::{Files,Models,Transcription,Word,lid};
 use tinytranslate::{SharedCore,Translator,TranslateOptions};
 
-#[derive(Clone,Copy,PartialEq,Eq,Debug)]
-pub enum Language{Auto,English,Russian}
-impl Language{pub const ALL:[Self;3]=[Self::Auto,Self::English,Self::Russian];pub fn label(self)->&'static str{match self{Self::Auto=>"Auto detect",Self::English=>"English",Self::Russian=>"Russian"}}}
 #[derive(Clone,Debug)]
 pub struct Track {pub label:String,pub language:String}
 #[derive(Clone,Debug)]
 pub struct Video {pub duration:f32,pub tracks:Vec<Track>}
 #[derive(Clone,Debug)]
-pub struct Job {pub id:usize,pub file:PathBuf,pub video:Video,pub track:usize,pub lang:Language}
+pub struct Job {pub id:usize,pub file:PathBuf,pub video:Video,pub track:usize,pub lang:String}
 #[derive(Clone)]
-pub struct Settings{pub models:PathBuf,pub threads:usize,pub formats:Vec<String>,pub informal:bool}
+pub struct Settings{pub models:PathBuf,pub threads:usize,pub formats:Vec<String>,pub informal:bool,pub languages:Vec<String>,pub keep_original:bool}
 #[derive(Clone,Debug)]
 pub enum Event{
     Job{ id:usize,stage:&'static str,progress:f32,detail:String,outputs:Option<Vec<PathBuf>> },
@@ -80,18 +77,18 @@ fn audio(path:&Path,track:usize,seconds:Option<u32>,stop:&AtomicBool,mut chunk:i
     Ok(samples as f32/16000.0)
 }
 pub fn prepare(settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>){
-    let count=models::ASSETS.len();
+    let assets=models::assets_for(&settings.languages);let count=assets.len();
     let result=(||->Result<()>{
-        for(i,a)in models::ASSETS.iter().enumerate(){
+        for(i,a)in assets.iter().enumerate(){
             let _=models::ensure(&settings.models,a,&stop,|p|{let _=tx.send(Event::Model{progress:(i as f32+p)/count as f32,detail:format!("{} · {}/{}",a.name,i+1,count)});})?;
         }
         Ok(())
     })();
-    let _=tx.send(Event::Model{progress:if result.is_ok(){1.0}else{0.0},detail:result.map(|_|"All models verified".to_owned()).unwrap_or_else(|e|e)});
+    let _=tx.send(Event::Model{progress:if result.is_ok(){1.0}else{0.0},detail:result.map(|_|"Selected models verified".to_owned()).unwrap_or_else(|e|e)});
     let _=tx.send(Event::Complete);
 }
 pub fn run(jobs:Vec<Job>,settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>){
-    let mut asr:Option<Models>=None;let mut lid_model:Option<lid::Model>=None;
+    let mut asr:Option<(&str,Models)>=None;let mut lid_model:Option<lid::Model>=None;
     let mut core:Option<Arc<SharedCore>>=None;let mut translator:Option<(String,Translator)>=None;
     let mut vad:Vec<u8>=Vec::new();
     let root=&settings.models;
@@ -101,15 +98,11 @@ pub fn run(jobs:Vec<Job>,settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>
         let result=(||->Result<()>{
             models::cancelled(&stop)?;
             job(&tx,j.id,"Loading",0.01,"Loading native TinyASR",None);
-            if asr.is_none(){
-                let a=models::unpack(root,"tinyasr","en-ru-uk.tzf",&stop)?;
-                vad=models::unpack(root,"tinyasr","silero_vad.onnx",&stop)?;
-                let mut m=Models::load(Files{asr:&a,vad:&vad}).map_err(str::to_owned)?;
-                m.set_threads(threads);asr=Some(m);
-            }
-            let lang=match j.lang{
-                Language::English=>"en".to_owned(),Language::Russian=>"ru".to_owned(),
-                Language::Auto=>{
+            if vad.is_empty(){vad=models::unpack(root,"tinyasr","silero_vad.onnx",&stop)?;}
+            let enabled:Vec<_>=settings.languages.iter().filter_map(|code|crate::catalog::language(code)).collect();
+            if enabled.is_empty(){return Err("Enable a language in Manage languages.".into());}
+            let spec=if j.lang=="auto"{
+                if enabled.len()==1{enabled[0]}else{
                     job(&tx,j.id,"Detecting",0.03,"Identifying spoken language",None);
                     if lid_model.is_none(){
                         let bytes=models::unpack(root,"tinyasr","tinylid.bin",&stop)?;
@@ -118,12 +111,23 @@ pub fn run(jobs:Vec<Job>,settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>
                     }
                     let mut sample=Vec::<f32>::new();
                     audio(&j.file,j.track,Some(90),&stop,|pcm|{sample.extend_from_slice(pcm);Ok(())})?;
-                    let (code,prob)=lid_model.as_ref().unwrap().detect(&sample,&["en","ru"]).ok_or("Language not detected. Pick English or Russian.")?;
-                    if prob<0.55{return Err("Language uncertain. Pick English or Russian and retry.".into());}
-                    code
+                    let candidates:Vec<_>=enabled.iter().map(|l|l.asr_code).collect();
+                    let (code,prob)=lid_model.as_ref().unwrap().detect(&sample,&candidates).ok_or("Language not detected. Choose the source language manually.")?;
+                    if prob<0.55{return Err("Language uncertain. Choose the source language manually and retry.".into());}
+                    enabled.iter().copied().find(|l|l.asr_code==code||l.code==code).ok_or("Detected language is not enabled. Choose it manually.")?
                 }
+            }else{
+                enabled.iter().copied().find(|l|l.code==j.lang).ok_or("Source language is not enabled.")?
             };
-            let mut stream=Transcription::new(asr.as_ref().unwrap(),&lang,4)?;
+            let lang=spec.code;
+            if asr.as_ref().map(|(file,_)|*file!=spec.asr_file).unwrap_or(true){
+                job(&tx,j.id,"Loading",0.04,format!("Loading {} model (download if needed)",spec.name),None);
+                asr=None;
+                let a=models::unpack(root,"tinyasr",spec.asr_file,&stop)?;
+                let mut m=Models::load(Files{asr:&a,vad:&vad}).map_err(str::to_owned)?;
+                m.set_threads(threads);asr=Some((spec.asr_file,m));
+            }
+            let mut stream=Transcription::new(&asr.as_ref().unwrap().1,spec.asr_code,4)?;
             let mut words:Vec<Word>=Vec::new();
             job(&tx,j.id,"Transcribing",0.05,format!("Recognizing {lang} speech"),None);
             let secs=audio(&j.file,j.track,None,&stop,|pcm|{
@@ -136,21 +140,25 @@ pub fn run(jobs:Vec<Job>,settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>
             let cues=subtitles::cues(&words,secs);
             if cues.is_empty(){return Err("No speech recognized. Check audio track and language.".into());}
             models::cancelled(&stop)?;
-            outputs.extend(subtitles::save(&j.file,&lang,&cues,&settings.formats)?);
+            if lang=="fa"{
+                outputs.extend(subtitles::save(&j.file,"fa",&cues,&settings.formats)?);
+                return Ok(());
+            }
+            outputs.extend(subtitles::save_original(&j.file,lang,&cues,&settings.formats,settings.keep_original)?);
             job(&tx,j.id,"Translating",0.59,"Preparing native TinyTranslate",Some(outputs.clone()));
             if core.is_none(){let bytes=models::unpack(root,"tinytranslate","core.ttpack",&stop)?;core=Some(Arc::new(SharedCore::from_bytes(&bytes)?));}
-            if translator.as_ref().map(|(l,_)|l!=&lang).unwrap_or(true){
-                let packs=[format!("{lang}.ttpack"),format!("{lang}_in.ttpack"),"fa.ttpack".into(),"fa_out.ttpack".into()];
+            if translator.as_ref().map(|(l,_)|l!=spec.tt_code).unwrap_or(true){
+                let packs=[format!("{}.ttpack",spec.tt_code),format!("{}_in.ttpack",spec.tt_code),"fa.ttpack".into(),"fa_out.ttpack".into()];
                 let mut data=Vec::new();for p in packs { data.push(models::unpack(root,"tinytranslate",&p,&stop)?); }
                 let mut t=Translator::from_shared_and_bytes(core.as_ref().unwrap().clone(),&data[0],&data[1],&data[2],&data[3])?;
-                t.set_threads(threads);translator=Some((lang.clone(),t));
+                t.set_threads(threads);translator=Some((spec.tt_code.to_owned(),t));
             }
             let t=&translator.as_ref().unwrap().1;let total=cues.len();let mut translated=Vec::with_capacity(total);
             for (i,cue) in cues.into_iter().enumerate(){
                 models::cancelled(&stop)?;
                 let s=t.translate_with_options(&cue.text,TranslateOptions{beam:4,ctrl_mask:if settings.informal{2}else{0},..Default::default()});
                 let text=s.split_whitespace().collect::<Vec<_>>().join(" ").replace('ي',"ی").replace('ك',"ک");
-                if text.is_empty(){return Err(format!("Empty translation at cue {}. Original subtitle saved.",i+1));}
+                if text.is_empty(){return Err(format!("Empty translation at cue {}.",i+1));}
                 translated.push(subtitles::Cue{text,..cue});
                 job(&tx,j.id,"Translating",0.59+0.38*(i+1) as f32/total as f32,format!("{} / {} subtitle lines",i+1,total),None);
             }

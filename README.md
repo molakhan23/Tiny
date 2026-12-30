@@ -1,4 +1,4 @@
-# TinySubtitle Native 3.0
+# TinySubtitle Native 3.1
 
 Native Windows desktop application for offline movie subtitles. No browser, Node.js or WebAssembly. It uses the original Rust TinyASR and TinyTranslate libraries, their existing quantized models, and FFmpeg / FFprobe installed on the system.
 
@@ -7,11 +7,11 @@ Open **Actions → Build Windows → latest successful run → Artifacts → Tin
 The artifact includes `TinySubtitle.exe` and, when the installer build succeeds, `TinySubtitle-Setup.exe`.
 
 ## Workflow
-- Add movies or drop them onto the window. Select English, Russian, or automatic language detection and the audio track.
-- Pick SRT or ASS (or both), conversational Persian or neutral translation, and CPU thread count.
+- Add movies or drop them onto the window. Open **Manage languages** to enable and download any of the 73 supported source languages, including Japanese, Korean, Chinese, and more. English and Russian are enabled by default. Select an enabled language or automatic detection and the audio track. Auto detection considers only enabled languages; select manually if uncertain.
+- Pick SRT or ASS (or both), conversational Persian or neutral translation, CPU thread count, and whether to **Save original-language subtitles**.
 - If you have models from TinySubtitle 2.0, the app looks in the old installation's model directory and settings automatically. For a portable older installation, choose **Use existing models folder** and select its `models` directory.
-- The application can fetch and verify the missing models. No movie is uploaded.
-- Choose Start; subtitles are saved beside the video. `Movie.srt` and `Movie.ass` are Persian; `Movie.en.srt` / `Movie.ru.srt` and corresponding ASS files hold the original dialogue. Existing Persian subtitles are backed up; original-language duplicates get a numeric suffix.
+- The application can fetch and verify the missing models for the enabled languages. Shared files are cached once; disabling a language does not delete downloaded files. New language models may download when needed during processing. No movie is uploaded.
+- Choose Start; subtitles are saved beside the video. `Movie.srt` and `Movie.ass` are Persian; `Movie.en.srt` / `Movie.ru.srt` / `Movie.ja.srt` and corresponding ASS files hold the original dialogue when enabled. Turning the option off creates only Persian files. Persian input is transcribed directly to the Persian filenames without translation. Existing Persian subtitles are backed up; original-language duplicates get a numeric suffix.
 - FFmpeg and FFprobe must be in PATH or next to the executable, as in the previous version.
 
 ## Build from source

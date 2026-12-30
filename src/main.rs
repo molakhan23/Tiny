@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod catalog;
 mod engine;
 mod models;
 mod subtitles;
 
 use eframe::egui::{self,Color32,RichText,FontId,Stroke,Vec2};
-use engine::{Event,Job,Language,Settings};
+use engine::{Event,Job,Settings};
 use serde::{Deserialize,Serialize};
 use std::{fs,path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
 
@@ -17,7 +18,12 @@ const BG:Color32=Color32::from_rgb(12,17,28);
 const LINE:Color32=Color32::from_rgb(45,59,80);
 
 #[derive(Serialize,Deserialize)]
-struct Config{models:PathBuf,srt:bool,ass:bool,informal:bool,threads:usize}
+struct Config{
+    models:PathBuf,srt:bool,ass:bool,informal:bool,threads:usize,
+    #[serde(default="catalog::default_languages")] languages:Vec<String>,
+    #[serde(default="default_keep_original")] keep_original:bool,
+}
+fn default_keep_original()->bool{true}
 fn data_dir()->PathBuf{
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(||std::env::temp_dir()).join("TinySubtitleNative")
 }
@@ -32,13 +38,14 @@ fn old_models()->PathBuf{
 }
 fn cfg_load()->Config{
     if let Ok(s)=fs::read_to_string(data_dir().join("settings.json")){if let Ok(c)=serde_json::from_str::<Config>(&s){return c;}}
-    Config{models:old_models(),srt:true,ass:true,informal:true,threads:std::thread::available_parallelism().map(|n|n.get().min(8)).unwrap_or(4)}
+    Config{models:old_models(),srt:true,ass:true,informal:true,languages:catalog::default_languages(),keep_original:true,threads:std::thread::available_parallelism().map(|n|n.get().min(8)).unwrap_or(4)}
 }
 #[derive(Clone)]
 struct Row{job:Job,stage:String,detail:String,progress:f32,outputs:Vec<PathBuf>}
 struct App{
     cfg:Config, rows:Vec<Row>, next_id:usize, busy:bool, model_run:bool, rx:Option<mpsc::Receiver<Event>>, stop:Arc<AtomicBool>,
     ffmpeg:bool, notice:String, model_progress:f32, model_detail:String, max_threads:usize,
+    language_window:bool,language_search:String,
 }
 impl App{
     fn new(cc:&eframe::CreationContext<'_>)->Self{
@@ -55,21 +62,21 @@ impl App{
             }
         }
         let max_threads=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(4).max(1);
-        let mut cfg=cfg_load();cfg.threads=cfg.threads.clamp(1,max_threads);
-        Self{cfg,rows:vec![],next_id:1,busy:false,model_run:false,rx:None,stop:Arc::new(AtomicBool::new(false)),ffmpeg:engine::ffmpeg_ready(),notice:String::new(),model_progress:0.,model_detail:String::new(),max_threads}
+        let mut cfg=cfg_load();cfg.threads=cfg.threads.clamp(1,max_threads);cfg.languages.retain(|c|catalog::language(c).is_some());cfg.languages.sort();cfg.languages.dedup();if cfg.languages.is_empty(){cfg.languages=catalog::default_languages();}
+        Self{cfg,rows:vec![],next_id:1,busy:false,model_run:false,rx:None,stop:Arc::new(AtomicBool::new(false)),ffmpeg:engine::ffmpeg_ready(),notice:String::new(),model_progress:0.,model_detail:String::new(),max_threads,language_window:false,language_search:String::new()}
     }
     fn save(&self){let d=data_dir();if fs::create_dir_all(&d).is_ok(){if let Ok(s)=serde_json::to_string_pretty(&self.cfg){let _=fs::write(d.join("settings.json"),s);}}}
     fn settings(&self)->Settings{
         let mut formats=Vec::new();if self.cfg.srt{formats.push("srt".into());}if self.cfg.ass{formats.push("ass".into());}
-        Settings{models:self.cfg.models.clone(),threads:self.cfg.threads,formats,informal:self.cfg.informal}
+        Settings{models:self.cfg.models.clone(),threads:self.cfg.threads,formats,informal:self.cfg.informal,languages:self.cfg.languages.clone(),keep_original:self.cfg.keep_original}
     }
     fn add(&mut self,files:Vec<PathBuf>){
         for file in files{
             if !engine::is_media(&file)||self.rows.iter().any(|r|r.job.file==file){continue;}
             match engine::probe(&file){
                 Ok(video)=>{
-                    let track=video.tracks.iter().position(|t|matches!(t.language.to_lowercase().as_str(),"en"|"ru"|"eng"|"rus")).unwrap_or(0);
-                    self.rows.push(Row{job:Job{id:self.next_id,file,video,track,lang:Language::Auto},stage:"Queued".into(),detail:"Ready to process".into(),progress:0.,outputs:vec![]});self.next_id+=1;
+                    let track=video.tracks.iter().position(|t|self.cfg.languages.iter().any(|l|catalog::matches_track(l,&t.language))).unwrap_or(0);
+                    self.rows.push(Row{job:Job{id:self.next_id,file,video,track,lang:"auto".into()},stage:"Queued".into(),detail:"Ready to process".into(),progress:0.,outputs:vec![]});self.next_id+=1;
                 }
                 Err(e)=>self.notice=format!("{}: {}",file.display(),e),
             }
@@ -82,13 +89,14 @@ impl App{
     }}
     fn start(&mut self,only:Option<usize>){
         if self.busy||!self.ffmpeg{return;}
+        if self.cfg.languages.is_empty(){self.notice="Enable at least one source language.".into();return;}
         let settings=self.settings();if settings.formats.is_empty(){self.notice="Choose SRT or ASS.".into();return;}
         let jobs:Vec<_>=self.rows.iter_mut().filter(|r|only.map_or(r.stage!="Done",|id|id==r.job.id)).map(|r|{r.stage="Waiting".into();r.detail="In queue".into();r.progress=0.;r.outputs.clear();r.job.clone()}).collect();
         if jobs.is_empty(){return;}
         self.stop=Arc::new(AtomicBool::new(false));let stop=self.stop.clone();let(tx,rx)=mpsc::channel();self.rx=Some(rx);self.busy=true;self.model_run=false;self.notice.clear();
         std::thread::spawn(move||engine::run(jobs,settings,stop,tx));
     }
-    fn prepare(&mut self){if self.busy{return;}self.stop=Arc::new(AtomicBool::new(false));let stop=self.stop.clone();let(tx,rx)=mpsc::channel();
+    fn prepare(&mut self){if self.busy||self.cfg.languages.is_empty(){return;}self.stop=Arc::new(AtomicBool::new(false));let stop=self.stop.clone();let(tx,rx)=mpsc::channel();
         self.rx=Some(rx);self.busy=true;self.model_run=true;self.model_progress=0.;let s=self.settings();
         std::thread::spawn(move||engine::prepare(s,stop,tx));
     }
@@ -123,6 +131,7 @@ impl App{
             changed|=ui.checkbox(&mut self.cfg.srt,"SRT  — universal subtitle").changed();
             changed|=ui.checkbox(&mut self.cfg.ass,"ASS  — styled subtitle").changed();
             if !self.cfg.ass&&!self.cfg.srt{self.cfg.srt=true;}
+            changed|=ui.checkbox(&mut self.cfg.keep_original,"Save original-language subtitles").on_hover_text("When off, only Persian subtitle files are created. Existing original files are not removed.").changed();
             ui.add_space(7.);ui.label(RichText::new("TRANSLATION").small().color(MUTED));
             changed|=ui.checkbox(&mut self.cfg.informal,"Conversational Persian").changed();
             ui.add_space(7.);ui.label(RichText::new("CPU THREADS").small().color(MUTED));
@@ -131,16 +140,22 @@ impl App{
         if changed{self.save();}
         ui.add_space(12.);ui.separator();ui.add_space(9.);
         ui.label(RichText::new("OUTPUT NAMES").small().color(MUTED));
-        for (name,desc) in [("Movie.srt","Persian"),("Movie.ass","Persian"),("Movie.en.srt","Original English"),("Movie.ru.srt","Original Russian")]{
-            ui.horizontal(|ui|{ui.label(RichText::new(name).monospace().color(BLUE));ui.label(RichText::new(desc).small().color(MUTED));});
+        if self.cfg.srt{ui.label(RichText::new("Movie.srt   Persian").monospace().color(BLUE));}
+        if self.cfg.ass{ui.label(RichText::new("Movie.ass   Persian").monospace().color(BLUE));}
+        if self.cfg.keep_original{
+            if self.cfg.srt{ui.label(RichText::new("Movie.ja.srt   Original (example)").monospace().color(MUTED));}
+            if self.cfg.ass{ui.label(RichText::new("Movie.ja.ass   Original (example)").monospace().color(MUTED));}
         }
-        ui.add_space(12.);ui.separator();ui.add_space(9.);ui.heading("Local models");
-        let (ready,bytes,total)=models::status(&self.cfg.models);
-        ui.horizontal(|ui|{ui.label(RichText::new(format!("{ready} / {} files",models::ASSETS.len())).color(if ready==models::ASSETS.len(){GREEN}else{MUTED}));ui.label(RichText::new(format!("{:.1} MB",bytes as f64/1e6)).small().color(MUTED));});
-        let progress=if self.busy&&self.model_run{self.model_progress}else{bytes as f32/total as f32};
+        ui.add_space(12.);ui.separator();ui.add_space(9.);ui.heading("Language packs");
+        ui.label(RichText::new(format!("{} enabled / {} supported",self.cfg.languages.len(),catalog::LANGUAGES.len())).color(MUTED));
+        ui.label(RichText::new(self.cfg.languages.iter().map(|c|catalog::label(c)).collect::<Vec<_>>().join(", ")).small().color(MUTED));
+        if ui.button("Manage languages").clicked(){self.language_window=true;}
+        let (ready,count,bytes,total)=models::status(&self.cfg.models,&self.cfg.languages);
+        ui.horizontal(|ui|{ui.label(RichText::new(format!("{ready} / {count} files")).color(if ready==count{GREEN}else{MUTED}));ui.label(RichText::new(format!("{:.1} MB",bytes as f64/1e6)).small().color(MUTED));});
+        let progress=if self.busy&&self.model_run{self.model_progress}else if total>0{bytes as f32/total as f32}else{0.};
         ui.add(egui::ProgressBar::new(progress).fill(BLUE).show_percentage());
         if !self.model_detail.is_empty(){ui.label(RichText::new(&self.model_detail).small().color(MUTED));}
-        if ui.add_enabled(!self.busy,egui::Button::new(if ready==models::ASSETS.len(){"Verify model files"}else{"Download models"})).clicked(){self.prepare();}
+        if ui.add_enabled(!self.busy,egui::Button::new(if ready==count{"Verify selected models"}else{"Download selected models"})).clicked(){self.prepare();}
         if ui.add_enabled(!self.busy,egui::Button::new("Use existing models folder")).clicked(){self.choose_models();}
         ui.label(RichText::new(self.cfg.models.display().to_string()).small().color(MUTED));
         ui.add_space(12.);ui.separator();ui.add_space(8.);
@@ -148,6 +163,52 @@ impl App{
         if ui.add_enabled(!self.busy,egui::Button::new("Check again")).clicked(){self.ffmpeg=engine::ffmpeg_ready();}
         ui.add_space(8.);ui.label(RichText::new("Native Rust · CPU inference · no browser").small().color(MUTED));
     }
+    fn languages_dialog(&mut self,ctx:&egui::Context){
+        if !self.language_window{return;}
+        let mut open=self.language_window;
+        let mut changed=false;
+        egui::Window::new("Manage languages").open(&mut open).default_width(500.).default_height(520.).resizable(true).show(ctx,|ui|{
+            ui.label("Enable source languages to use in the queue. Download only selected models.");
+            ui.add(egui::TextEdit::singleline(&mut self.language_search).hint_text("Search language or code"));
+            let search=self.language_search.trim().to_lowercase();
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(340.).auto_shrink([false,true]).show(ui,|ui|{
+                for l in catalog::LANGUAGES{
+                    if !search.is_empty()&&!l.name.to_lowercase().contains(&search)&&!l.code.contains(&search){continue;}
+                    let mut enabled=self.cfg.languages.iter().any(|c|c==l.code);
+                    ui.horizontal(|ui|{
+                        let before=enabled;
+                        if ui.add_enabled(!self.busy,egui::Checkbox::new(&mut enabled,format!("{} ({})",l.name,l.code))).changed(){
+                            if enabled {self.cfg.languages.push(l.code.to_owned());changed=true;}
+                            else if self.cfg.languages.len()>1{self.cfg.languages.retain(|c|c!=l.code);changed=true;}
+                            else if before{self.notice="Keep at least one language enabled.".into();}
+                        }
+                        let (_,_,bytes,total)=models::status(&self.cfg.models,&[l.code.to_owned()]);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                            if bytes==total{ui.label(RichText::new("Downloaded").small().color(GREEN));}
+                            else{ui.label(RichText::new(format!("{:.1} MB missing",(total-bytes) as f64/1e6)).small().color(MUTED));}
+                        });
+                    });
+                }
+            });
+            ui.separator();
+            let (_,_,bytes,total)=models::status(&self.cfg.models,&self.cfg.languages);
+            ui.label(format!("{} enabled · {:.1} MB to download (shared files counted once)",self.cfg.languages.len(),(total-bytes) as f64/1e6));
+            if self.busy&&self.model_run{ui.add(egui::ProgressBar::new(self.model_progress).show_percentage());ui.label(&self.model_detail);}
+            ui.horizontal(|ui|{
+                if ui.add_enabled(!self.busy,egui::Button::new(if bytes==total{"Verify selected"}else{"Download selected"}).fill(Color32::from_rgb(54,111,233))).clicked(){self.prepare();}
+                if self.busy&&self.model_run&&ui.button("Cancel download").clicked(){self.stop.store(true,Ordering::Relaxed);}
+                if ui.button("Done").clicked(){self.language_window=false;}
+            });
+        });
+        self.language_window &= open;
+        if changed{
+            self.cfg.languages.sort();
+            for r in &mut self.rows{if r.job.lang!="auto"&&!self.cfg.languages.contains(&r.job.lang){r.job.lang="auto".into();}}
+            self.model_detail.clear();self.save();
+        }
+    }
+
 }
 impl Drop for App{fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);}}
 fn format_duration(s:f32)->String{let n=s.max(0.) as u64;format!("{:02}:{:02}:{:02}",n/3600,n/60%60,n%60)}
@@ -159,7 +220,7 @@ impl eframe::App for App{
         let dropped:Vec<_>=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect());
         if !self.busy&&!dropped.is_empty(){self.add(dropped);}
         egui::TopBottomPanel::top("top").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(15))).show(ctx,|ui|{
-            ui.horizontal(|ui|{ui.label(RichText::new("◈").size(30.).color(BLUE));ui.vertical(|ui|{ui.label(RichText::new("TinySubtitle").size(22.).strong());ui.label(RichText::new("NATIVE DESKTOP  /  3.0").small().color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new("●  LOCAL PROCESSING").color(GREEN).small());});});
+            ui.horizontal(|ui|{ui.label(RichText::new("◈").size(30.).color(BLUE));ui.vertical(|ui|{ui.label(RichText::new("TinySubtitle").size(22.).strong());ui.label(RichText::new("NATIVE DESKTOP  /  3.1").small().color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new("●  LOCAL PROCESSING").color(GREEN).small());});});
         });
         egui::SidePanel::right("settings").resizable(false).default_width(308.).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(16))).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|self.sidebar(ui));});
         egui::TopBottomPanel::bottom("bottom").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(15))).show(ctx,|ui|{
@@ -189,6 +250,7 @@ impl eframe::App for App{
             }else{
                 let mut remove=None;let mut retry=None;
                 let busy=self.busy;
+                let enabled=&self.cfg.languages;
                 egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
                     for r in &mut self.rows{
                         egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.,LINE)).corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::same(13)).show(ui,|ui|{
@@ -205,7 +267,7 @@ impl eframe::App for App{
                             ui.add_enabled_ui(!busy,|ui|{
                                 ui.horizontal_wrapped(|ui|{
                                     ui.label(RichText::new("Language").small().color(MUTED));
-                                    egui::ComboBox::from_id_salt(("lang",r.job.id)).selected_text(r.job.lang.label()).show_ui(ui,|ui|{for lang in Language::ALL{ui.selectable_value(&mut r.job.lang,lang,lang.label());}});
+                                    egui::ComboBox::from_id_salt(("lang",r.job.id)).selected_text(catalog::label(&r.job.lang)).show_ui(ui,|ui|{ui.selectable_value(&mut r.job.lang,"auto".into(),"Auto detect");for l in catalog::LANGUAGES.iter().filter(|l|enabled.iter().any(|c|c==l.code)){ui.selectable_value(&mut r.job.lang,l.code.to_owned(),l.name);}});
                                     ui.label(RichText::new("Track").small().color(MUTED));
                                     let selected=r.job.video.tracks.get(r.job.track).map(|t|t.label.as_str()).unwrap_or("Audio");
                                     egui::ComboBox::from_id_salt(("track",r.job.id)).width(210.).selected_text(selected).show_ui(ui,|ui|{for(i,t)in r.job.video.tracks.iter().enumerate(){ui.selectable_value(&mut r.job.track,i,&t.label);}});
@@ -221,6 +283,7 @@ impl eframe::App for App{
                 if let Some(id)=retry{self.start(Some(id));}
             }
         });
+        self.languages_dialog(ctx);
     }
 }
 fn main()->eframe::Result<()>{
