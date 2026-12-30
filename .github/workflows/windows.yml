@@ -44,6 +44,8 @@ jobs:
         run: rustup update stable; rustup default stable
       - name: Test subtitle naming and backups
         run: cargo test --release
+      - name: Test real speaker diarization
+        run: cargo test --release actual_speaker_model -- --ignored --nocapture
       - name: Compile native executable
         run: cargo build --release
       - name: Package portable EXE
@@ -54,6 +56,9 @@ jobs:
           Copy-Item README.md dist/README.md
           Copy-Item vendor/tinyasr/LICENSE dist/LICENSE-TinyASR.txt
           Copy-Item vendor/tinytranslate/LICENSE dist/LICENSE-TinyTranslate.txt
+          Invoke-WebRequest https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.13.7/LICENSE -OutFile dist/LICENSE-SherpaONNX.txt
+          Invoke-WebRequest https://raw.githubusercontent.com/microsoft/onnxruntime/v1.27.1/LICENSE -OutFile dist/LICENSE-ONNXRuntime.txt
+          Invoke-WebRequest https://raw.githubusercontent.com/microsoft/onnxruntime/v1.27.1/ThirdPartyNotices.txt -OutFile dist/ThirdPartyNotices-ONNXRuntime.txt
       - name: Create Windows installer
         continue-on-error: true
         shell: pwsh

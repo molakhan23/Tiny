@@ -4,20 +4,24 @@ use tinyasr::Word;
 
 #[derive(Clone,Debug)]
 pub struct Cue {pub start:f32,pub end:f32,pub text:String}
-pub fn cues(words:&[Word],duration:f32)->Vec<Cue> {
+pub fn cues(words:&[Word],duration:f32,speakers:&[crate::diarization::Segment])->Vec<Cue> {
     let mut out=Vec::new();let mut cur:Option<Cue>=None;
+    let mut matcher=crate::diarization::SpeakerMatcher::new(speakers);let mut last_speaker=None;
     for w in words {
         if !w.start.is_finite()||!w.end.is_finite(){continue;}
         let s=w.text.trim(); if s.is_empty(){if w.text.contains('\n'){if let Some(c)=cur.take(){out.push(c);}}continue;}
         let start=w.start.max(0.0);let end=w.end.max(start+0.04);
         let punctuation=s.starts_with([',','.','!','?',':',';',')',']','…']);
         let separator=if w.join||punctuation{""}else{" "};
-        let split=cur.as_ref().map(|c| !w.join&&!punctuation&&(
+        let speaker=if punctuation&&cur.is_some(){last_speaker}else{matcher.speaker(start,end,last_speaker)};
+        let speaker_changed=!speakers.is_empty()&&cur.is_some()&&speaker!=last_speaker;
+        let split=speaker_changed||cur.as_ref().map(|c| !w.join&&!punctuation&&(
             start-c.end>0.85||end-c.start>6.2||c.text.chars().count()+separator.len()+s.chars().count()>80||
             (c.text.ends_with(['.','!','?','…'])&&c.end-c.start>1.0))).unwrap_or(false);
         if split{if let Some(c)=cur.take(){out.push(c);}}
         if let Some(c)=cur.as_mut(){c.text.push_str(separator);c.text.push_str(s);c.end=c.end.max(end);}
         else { cur=Some(Cue{start,end,text:s.to_owned()}); }
+        last_speaker=speaker;
     }
     if let Some(c)=cur.take(){out.push(c);}
     for i in 0..out.len(){
@@ -73,6 +77,31 @@ pub fn save_original(video:&Path,lang:&str,items:&[Cue],formats:&[String],enable
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn new_cue_on_speaker_switch_even_without_pause_or_punctuation(){
+        let words=vec![
+            Word{text:"Are you".into(),start:0.1,end:0.6,join:false},
+            Word{text:"ready".into(),start:0.61,end:0.95,join:false},
+            Word{text:"Yes".into(),start:1.0,end:1.22,join:false},
+            Word{text:"of course".into(),start:1.23,end:1.8,join:false},
+            Word{text:"Great".into(),start:1.81,end:2.0,join:false},
+        ];
+        let turns=vec![
+            crate::diarization::Segment{start:0.,end:1.,speaker:7},
+            crate::diarization::Segment{start:1.,end:1.81,speaker:3},
+            crate::diarization::Segment{start:1.81,end:2.1,speaker:7},
+        ];
+        let c=cues(&words,2.2,&turns);
+        assert_eq!(c.iter().map(|c|c.text.as_str()).collect::<Vec<_>>(),vec!["Are you ready","Yes of course","Great"]);
+        assert!(c.windows(2).all(|c|c[0].end<=c[1].start));
+        assert_eq!(cues(&words,2.2,&[]).len(),1);
+    }
+    #[test]fn japanese_joined_tokens_split_at_speaker_boundary(){
+        let words=vec![Word{text:"はい".into(),start:0.2,end:0.6,join:true},Word{text:"いいえ".into(),start:0.61,end:1.0,join:true}];
+        let turns=vec![crate::diarization::Segment{start:0.,end:0.6,speaker:0},crate::diarization::Segment{start:0.6,end:1.2,speaker:1}];
+        let c=cues(&words,1.2,&turns);
+        assert_eq!(c.len(),2);
+        assert_eq!(c[0].text,"はい");assert_eq!(c[1].text,"いいえ");
+    }
     #[test]fn optional_original_and_japanese(){
         let dir=tempfile::tempdir().unwrap();let video=dir.path().join("Movie.mkv");
         let items=vec![Cue{start:1.,end:2.,text:"こんにちは".into()}];

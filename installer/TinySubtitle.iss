@@ -1,5 +1,5 @@
 #define AppName "TinySubtitle Native"
-#define AppVersion "3.1.0"
+#define AppVersion "3.2.0"
 [Setup]
 AppId={{F1CD230D-DF79-45D7-A149-79BC691B6641}
 AppName={#AppName}
@@ -21,6 +21,9 @@ Source: "..\target\release\tinysubtitle.exe"; DestDir: "{app}"; DestName: "TinyS
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\LICENSE-TinyASR.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\LICENSE-TinyTranslate.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\LICENSE-SherpaONNX.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\LICENSE-ONNXRuntime.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\ThirdPartyNotices-ONNXRuntime.txt"; DestDir: "{app}"; Flags: ignoreversion
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: checkedonce
 [Icons]

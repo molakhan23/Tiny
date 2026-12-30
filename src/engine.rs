@@ -1,4 +1,4 @@
-use crate::{models::{self,Result},subtitles};
+use crate::{models::{self,Result},subtitles,diarization};
 use serde_json::Value;
 use std::{ffi::OsStr,io::Read,path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{Arc,atomic::AtomicBool,mpsc::Sender}};
 use tinyasr::{Files,Models,Transcription,Word,lid};
@@ -11,7 +11,7 @@ pub struct Video {pub duration:f32,pub tracks:Vec<Track>}
 #[derive(Clone,Debug)]
 pub struct Job {pub id:usize,pub file:PathBuf,pub video:Video,pub track:usize,pub lang:String}
 #[derive(Clone)]
-pub struct Settings{pub models:PathBuf,pub threads:usize,pub formats:Vec<String>,pub informal:bool,pub languages:Vec<String>,pub keep_original:bool}
+pub struct Settings{pub models:PathBuf,pub threads:usize,pub formats:Vec<String>,pub informal:bool,pub languages:Vec<String>,pub keep_original:bool,pub separate_speakers:bool,pub expected_speakers:usize}
 #[derive(Clone,Debug)]
 pub enum Event{
     Job{ id:usize,stage:&'static str,progress:f32,detail:String,outputs:Option<Vec<PathBuf>> },
@@ -77,10 +77,13 @@ fn audio(path:&Path,track:usize,seconds:Option<u32>,stop:&AtomicBool,mut chunk:i
     Ok(samples as f32/16000.0)
 }
 pub fn prepare(settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>){
-    let assets=models::assets_for(&settings.languages);let count=assets.len();
+    let assets=models::assets_for(&settings.languages);let count=assets.len();let scale=if settings.separate_speakers{0.75}else{1.0};
     let result=(||->Result<()>{
         for(i,a)in assets.iter().enumerate(){
-            let _=models::ensure(&settings.models,a,&stop,|p|{let _=tx.send(Event::Model{progress:(i as f32+p)/count as f32,detail:format!("{} · {}/{}",a.name,i+1,count)});})?;
+            let _=models::ensure(&settings.models,a,&stop,|p|{let _=tx.send(Event::Model{progress:scale*(i as f32+p)/count as f32,detail:format!("{} · {}/{}",a.name,i+1,count)});})?;
+        }
+        if settings.separate_speakers{
+            diarization::prepare(&settings.models,&stop,|p,detail|{let _=tx.send(Event::Model{progress:scale+(1.-scale)*p,detail});})?;
         }
         Ok(())
     })();
@@ -129,15 +132,36 @@ pub fn run(jobs:Vec<Job>,settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>
             }
             let mut stream=Transcription::new(&asr.as_ref().unwrap().1,spec.asr_code,4)?;
             let mut words:Vec<Word>=Vec::new();
+            let speaker_dir=if settings.separate_speakers{
+                job(&tx,j.id,"Loading",0.04,"Preparing local speaker models (~46 MB once)",None);
+                diarization::prepare(root,&stop,|_,detail|{job(&tx,j.id,"Loading",0.04,detail,None);})?;
+                Some(tempfile::tempdir().map_err(|e|e.to_string())?)
+            }else{None};
+            let mut speaker_pcm=if let Some(dir)=&speaker_dir{
+                Some(std::fs::File::create(dir.path().join("audio.f32le")).map_err(|e|e.to_string())?)
+            }else{None};
+            let recognition_weight=if settings.separate_speakers{0.39}else{0.52};
             job(&tx,j.id,"Transcribing",0.05,format!("Recognizing {lang} speech"),None);
             let secs=audio(&j.file,j.track,None,&stop,|pcm|{
+                if let Some(file)=speaker_pcm.as_mut(){diarization::write_pcm(file,pcm)?;}
                 stream.push(pcm);
                 for part in stream.by_ref(){models::cancelled(&stop)?;words.extend(part);}
                 let pos=stream.position();let f=if j.video.duration>0.0{(pos/j.video.duration).clamp(0.,1.)}else{0.};
-                job(&tx,j.id,"Transcribing",0.05+0.52*f,format!("{:.0}s decoded · {} words",pos,words.len()),None);Ok(())
+                job(&tx,j.id,"Transcribing",0.05+recognition_weight*f,format!("{:.0}s decoded · {} words",pos,words.len()),None);Ok(())
             })?;
             stream.finish();for part in stream.by_ref(){models::cancelled(&stop)?;words.extend(part);}
-            let cues=subtitles::cues(&words,secs);
+            drop(speaker_pcm);
+            if words.is_empty(){return Err("No speech recognized. Check audio track and language.".into());}
+            let speaker_segments=if let Some(dir)=&speaker_dir{
+                job(&tx,j.id,"Speakers",0.46,"Analyzing who speaks when (local CPU; may take a few minutes)",None);
+                let segments=diarization::analyze(root,&dir.path().join("audio.f32le"),&dir.path().join("turns.json"),threads,settings.expected_speakers,&stop)?;
+                if segments.is_empty(){return Err("No speaker turns detected. Check the audio track or disable separate speakers and retry.".into());}
+                let speakers=segments.iter().map(|s|s.speaker).collect::<std::collections::HashSet<_>>().len();
+                job(&tx,j.id,"Speakers",0.57,format!("{speakers} speakers · {} detected turns",segments.len()),None);
+                segments
+            }else{Vec::new()};
+            drop(speaker_dir);
+            let cues=subtitles::cues(&words,secs,&speaker_segments);
             if cues.is_empty(){return Err("No speech recognized. Check audio track and language.".into());}
             models::cancelled(&stop)?;
             if lang=="fa"{

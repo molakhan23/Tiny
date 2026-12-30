@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod catalog;
+mod diarization;
 mod engine;
 mod models;
 mod subtitles;
@@ -22,6 +23,8 @@ struct Config{
     models:PathBuf,srt:bool,ass:bool,informal:bool,threads:usize,
     #[serde(default="catalog::default_languages")] languages:Vec<String>,
     #[serde(default="default_keep_original")] keep_original:bool,
+    #[serde(default="default_keep_original")] separate_speakers:bool,
+    #[serde(default)] expected_speakers:usize,
 }
 fn default_keep_original()->bool{true}
 fn data_dir()->PathBuf{
@@ -38,7 +41,7 @@ fn old_models()->PathBuf{
 }
 fn cfg_load()->Config{
     if let Ok(s)=fs::read_to_string(data_dir().join("settings.json")){if let Ok(c)=serde_json::from_str::<Config>(&s){return c;}}
-    Config{models:old_models(),srt:true,ass:true,informal:true,languages:catalog::default_languages(),keep_original:true,threads:std::thread::available_parallelism().map(|n|n.get().min(8)).unwrap_or(4)}
+    Config{models:old_models(),srt:true,ass:true,informal:true,languages:catalog::default_languages(),keep_original:true,separate_speakers:true,expected_speakers:0,threads:std::thread::available_parallelism().map(|n|n.get().min(8)).unwrap_or(4)}
 }
 #[derive(Clone)]
 struct Row{job:Job,stage:String,detail:String,progress:f32,outputs:Vec<PathBuf>}
@@ -68,7 +71,7 @@ impl App{
     fn save(&self){let d=data_dir();if fs::create_dir_all(&d).is_ok(){if let Ok(s)=serde_json::to_string_pretty(&self.cfg){let _=fs::write(d.join("settings.json"),s);}}}
     fn settings(&self)->Settings{
         let mut formats=Vec::new();if self.cfg.srt{formats.push("srt".into());}if self.cfg.ass{formats.push("ass".into());}
-        Settings{models:self.cfg.models.clone(),threads:self.cfg.threads,formats,informal:self.cfg.informal,languages:self.cfg.languages.clone(),keep_original:self.cfg.keep_original}
+        Settings{models:self.cfg.models.clone(),threads:self.cfg.threads,formats,informal:self.cfg.informal,languages:self.cfg.languages.clone(),keep_original:self.cfg.keep_original,separate_speakers:self.cfg.separate_speakers,expected_speakers:self.cfg.expected_speakers}
     }
     fn add(&mut self,files:Vec<PathBuf>){
         for file in files{
@@ -132,6 +135,15 @@ impl App{
             changed|=ui.checkbox(&mut self.cfg.ass,"ASS  — styled subtitle").changed();
             if !self.cfg.ass&&!self.cfg.srt{self.cfg.srt=true;}
             changed|=ui.checkbox(&mut self.cfg.keep_original,"Save original-language subtitles").on_hover_text("When off, only Persian subtitle files are created. Existing original files are not removed.").changed();
+            changed|=ui.checkbox(&mut self.cfg.separate_speakers,"Separate speakers").on_hover_text("Identify anonymous speaker turns using local audio analysis, then start a new subtitle on each turn.").changed();
+            if self.cfg.separate_speakers{
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(RichText::new("Speaker count").small().color(MUTED));
+                    changed|=ui.add(egui::Slider::new(&mut self.cfg.expected_speakers,0..=30).custom_formatter(|n,_|if n==0.{"Auto".into()}else{format!("{n:.0}")})).on_hover_text("Leave at Auto unless you know the number of speakers.").changed();
+                });
+                let ready=diarization::downloaded(&self.cfg.models);
+                ui.label(RichText::new(if ready{"Speaker models downloaded"}else{"Speaker models: ~46 MB one-time download"}).small().color(if ready{GREEN}else{MUTED}));
+            }
             ui.add_space(7.);ui.label(RichText::new("TRANSLATION").small().color(MUTED));
             changed|=ui.checkbox(&mut self.cfg.informal,"Conversational Persian").changed();
             ui.add_space(7.);ui.label(RichText::new("CPU THREADS").small().color(MUTED));
@@ -155,7 +167,7 @@ impl App{
         let progress=if self.busy&&self.model_run{self.model_progress}else if total>0{bytes as f32/total as f32}else{0.};
         ui.add(egui::ProgressBar::new(progress).fill(BLUE).show_percentage());
         if !self.model_detail.is_empty(){ui.label(RichText::new(&self.model_detail).small().color(MUTED));}
-        if ui.add_enabled(!self.busy,egui::Button::new(if ready==count{"Verify selected models"}else{"Download selected models"})).clicked(){self.prepare();}
+        if ui.add_enabled(!self.busy,egui::Button::new(if ready==count&&(!self.cfg.separate_speakers||diarization::downloaded(&self.cfg.models)){"Verify selected models"}else{"Download selected models"})).clicked(){self.prepare();}
         if ui.add_enabled(!self.busy,egui::Button::new("Use existing models folder")).clicked(){self.choose_models();}
         ui.label(RichText::new(self.cfg.models.display().to_string()).small().color(MUTED));
         ui.add_space(12.);ui.separator();ui.add_space(8.);
@@ -196,7 +208,7 @@ impl App{
             ui.label(format!("{} enabled · {:.1} MB to download (shared files counted once)",self.cfg.languages.len(),(total-bytes) as f64/1e6));
             if self.busy&&self.model_run{ui.add(egui::ProgressBar::new(self.model_progress).show_percentage());ui.label(&self.model_detail);}
             ui.horizontal(|ui|{
-                if ui.add_enabled(!self.busy,egui::Button::new(if bytes==total{"Verify selected"}else{"Download selected"}).fill(Color32::from_rgb(54,111,233))).clicked(){self.prepare();}
+                if ui.add_enabled(!self.busy,egui::Button::new(if bytes==total&&(!self.cfg.separate_speakers||diarization::downloaded(&self.cfg.models)){"Verify selected"}else{"Download selected"}).fill(Color32::from_rgb(54,111,233))).clicked(){self.prepare();}
                 if self.busy&&self.model_run&&ui.button("Cancel download").clicked(){self.stop.store(true,Ordering::Relaxed);}
                 if ui.button("Done").clicked(){self.language_window=false;}
             });
@@ -220,7 +232,7 @@ impl eframe::App for App{
         let dropped:Vec<_>=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect());
         if !self.busy&&!dropped.is_empty(){self.add(dropped);}
         egui::TopBottomPanel::top("top").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(15))).show(ctx,|ui|{
-            ui.horizontal(|ui|{ui.label(RichText::new("◈").size(30.).color(BLUE));ui.vertical(|ui|{ui.label(RichText::new("TinySubtitle").size(22.).strong());ui.label(RichText::new("NATIVE DESKTOP  /  3.1").small().color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new("●  LOCAL PROCESSING").color(GREEN).small());});});
+            ui.horizontal(|ui|{ui.label(RichText::new("◈").size(30.).color(BLUE));ui.vertical(|ui|{ui.label(RichText::new("TinySubtitle").size(22.).strong());ui.label(RichText::new("NATIVE DESKTOP  /  3.2").small().color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new("●  LOCAL PROCESSING").color(GREEN).small());});});
         });
         egui::SidePanel::right("settings").resizable(false).default_width(308.).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(16))).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|self.sidebar(ui));});
         egui::TopBottomPanel::bottom("bottom").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(15))).show(ctx,|ui|{
@@ -287,6 +299,10 @@ impl eframe::App for App{
     }
 }
 fn main()->eframe::Result<()>{
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    if args.first().map(|s|s=="--diarize-worker").unwrap_or(false){
+        std::process::exit(diarization::worker(&args[1..]));
+    }
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.,780.]).with_min_inner_size([780.,520.]),..Default::default()};
     eframe::run_native("TinySubtitle Native",options,Box::new(|cc|Ok(Box::new(App::new(cc)))))
 }
