@@ -1,5 +1,5 @@
 #define AppName "TinySubtitle Native"
-#define AppVersion "3.2.0"
+#define AppVersion "3.2.1"
 [Setup]
 AppId={{F1CD230D-DF79-45D7-A149-79BC691B6641}
 AppName={#AppName}

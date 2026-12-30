@@ -25,8 +25,10 @@ struct Config{
     #[serde(default="default_keep_original")] keep_original:bool,
     #[serde(default="default_keep_original")] separate_speakers:bool,
     #[serde(default)] expected_speakers:usize,
+    #[serde(default="default_sensitivity")] speaker_sensitivity:usize,
 }
 fn default_keep_original()->bool{true}
+fn default_sensitivity()->usize{1}
 fn data_dir()->PathBuf{
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(||std::env::temp_dir()).join("TinySubtitleNative")
 }
@@ -41,7 +43,7 @@ fn old_models()->PathBuf{
 }
 fn cfg_load()->Config{
     if let Ok(s)=fs::read_to_string(data_dir().join("settings.json")){if let Ok(c)=serde_json::from_str::<Config>(&s){return c;}}
-    Config{models:old_models(),srt:true,ass:true,informal:true,languages:catalog::default_languages(),keep_original:true,separate_speakers:true,expected_speakers:0,threads:std::thread::available_parallelism().map(|n|n.get().min(8)).unwrap_or(4)}
+    Config{models:old_models(),srt:true,ass:true,informal:true,languages:catalog::default_languages(),keep_original:true,separate_speakers:true,expected_speakers:0,speaker_sensitivity:1,threads:std::thread::available_parallelism().map(|n|n.get().min(8)).unwrap_or(4)}
 }
 #[derive(Clone)]
 struct Row{job:Job,stage:String,detail:String,progress:f32,outputs:Vec<PathBuf>}
@@ -71,7 +73,7 @@ impl App{
     fn save(&self){let d=data_dir();if fs::create_dir_all(&d).is_ok(){if let Ok(s)=serde_json::to_string_pretty(&self.cfg){let _=fs::write(d.join("settings.json"),s);}}}
     fn settings(&self)->Settings{
         let mut formats=Vec::new();if self.cfg.srt{formats.push("srt".into());}if self.cfg.ass{formats.push("ass".into());}
-        Settings{models:self.cfg.models.clone(),threads:self.cfg.threads,formats,informal:self.cfg.informal,languages:self.cfg.languages.clone(),keep_original:self.cfg.keep_original,separate_speakers:self.cfg.separate_speakers,expected_speakers:self.cfg.expected_speakers}
+        Settings{models:self.cfg.models.clone(),threads:self.cfg.threads,formats,informal:self.cfg.informal,languages:self.cfg.languages.clone(),keep_original:self.cfg.keep_original,separate_speakers:self.cfg.separate_speakers,expected_speakers:self.cfg.expected_speakers,speaker_sensitivity:self.cfg.speaker_sensitivity}
     }
     fn add(&mut self,files:Vec<PathBuf>){
         for file in files{
@@ -141,6 +143,16 @@ impl App{
                     ui.label(RichText::new("Speaker count").small().color(MUTED));
                     changed|=ui.add(egui::Slider::new(&mut self.cfg.expected_speakers,0..=30).custom_formatter(|n,_|if n==0.{"Auto".into()}else{format!("{n:.0}")})).on_hover_text("Leave at Auto unless you know the number of speakers.").changed();
                 });
+                if self.cfg.expected_speakers==0{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(RichText::new("Voice matching").small().color(MUTED));
+                        let labels=["More splits","Balanced","Fewer splits"];
+                        let before=self.cfg.speaker_sensitivity.min(2);
+                        egui::ComboBox::from_id_salt("speaker_sensitivity").selected_text(labels[before]).show_ui(ui,|ui|{
+                            for (i,label) in labels.into_iter().enumerate(){changed|=ui.selectable_value(&mut self.cfg.speaker_sensitivity,i,label).changed();}
+                        });
+                    });
+                }
                 let ready=diarization::downloaded(&self.cfg.models);
                 ui.label(RichText::new(if ready{"Speaker models downloaded"}else{"Speaker models: ~46 MB one-time download"}).small().color(if ready{GREEN}else{MUTED}));
             }
@@ -232,7 +244,7 @@ impl eframe::App for App{
         let dropped:Vec<_>=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect());
         if !self.busy&&!dropped.is_empty(){self.add(dropped);}
         egui::TopBottomPanel::top("top").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(15))).show(ctx,|ui|{
-            ui.horizontal(|ui|{ui.label(RichText::new("◈").size(30.).color(BLUE));ui.vertical(|ui|{ui.label(RichText::new("TinySubtitle").size(22.).strong());ui.label(RichText::new("NATIVE DESKTOP  /  3.2").small().color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new("●  LOCAL PROCESSING").color(GREEN).small());});});
+            ui.horizontal(|ui|{ui.label(RichText::new("◈").size(30.).color(BLUE));ui.vertical(|ui|{ui.label(RichText::new("TinySubtitle").size(22.).strong());ui.label(RichText::new("NATIVE DESKTOP  /  3.2.1").small().color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new("●  LOCAL PROCESSING").color(GREEN).small());});});
         });
         egui::SidePanel::right("settings").resizable(false).default_width(308.).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(16))).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|self.sidebar(ui));});
         egui::TopBottomPanel::bottom("bottom").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(15))).show(ctx,|ui|{

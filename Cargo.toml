@@ -1,6 +1,6 @@
 [package]
 name = "tinysubtitle"
-version = "3.2.0"
+version = "3.2.1"
 edition = "2021"
 description = "Native offline movie subtitles with TinyASR and TinyTranslate"
 

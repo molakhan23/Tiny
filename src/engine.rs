@@ -11,7 +11,7 @@ pub struct Video {pub duration:f32,pub tracks:Vec<Track>}
 #[derive(Clone,Debug)]
 pub struct Job {pub id:usize,pub file:PathBuf,pub video:Video,pub track:usize,pub lang:String}
 #[derive(Clone)]
-pub struct Settings{pub models:PathBuf,pub threads:usize,pub formats:Vec<String>,pub informal:bool,pub languages:Vec<String>,pub keep_original:bool,pub separate_speakers:bool,pub expected_speakers:usize}
+pub struct Settings{pub models:PathBuf,pub threads:usize,pub formats:Vec<String>,pub informal:bool,pub languages:Vec<String>,pub keep_original:bool,pub separate_speakers:bool,pub expected_speakers:usize,pub speaker_sensitivity:usize}
 #[derive(Clone,Debug)]
 pub enum Event{
     Job{ id:usize,stage:&'static str,progress:f32,detail:String,outputs:Option<Vec<PathBuf>> },
@@ -154,7 +154,7 @@ pub fn run(jobs:Vec<Job>,settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>
             if words.is_empty(){return Err("No speech recognized. Check audio track and language.".into());}
             let speaker_segments=if let Some(dir)=&speaker_dir{
                 job(&tx,j.id,"Speakers",0.46,"Analyzing who speaks when (local CPU; may take a few minutes)",None);
-                let segments=diarization::analyze(root,&dir.path().join("audio.f32le"),&dir.path().join("turns.json"),threads,settings.expected_speakers,&stop)?;
+                let segments=diarization::analyze(root,&dir.path().join("audio.f32le"),&dir.path().join("turns.json"),threads,settings.expected_speakers,diarization::threshold_for(settings.speaker_sensitivity),&stop)?;
                 if segments.is_empty(){return Err("No speaker turns detected. Check the audio track or disable separate speakers and retry.".into());}
                 let speakers=segments.iter().map(|s|s.speaker).collect::<std::collections::HashSet<_>>().len();
                 job(&tx,j.id,"Speakers",0.57,format!("{speakers} speakers · {} detected turns",segments.len()),None);

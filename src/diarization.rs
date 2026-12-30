@@ -48,7 +48,9 @@ pub fn prepare(root:&Path,stop:&AtomicBool,mut progress:impl FnMut(f32,String))-
     }
     progress(1.,"Speaker models verified".into());Ok(())
 }
-fn infer(root:&Path,pcm:&[f32],threads:usize,expected:usize)->Result<Vec<Segment>>{
+pub const DEFAULT_THRESHOLD:f32=0.65;
+pub fn threshold_for(preset:usize)->f32{match preset{0=>0.5,2=>0.75,_=>DEFAULT_THRESHOLD}}
+fn infer(root:&Path,pcm:&[f32],threads:usize,expected:usize,threshold:f32)->Result<Vec<Segment>>{
     if pcm.is_empty(){return Err("Empty audio for speaker detection.".into());}
     let threads=threads.clamp(1,32) as i32;
     let config=OfflineSpeakerDiarizationConfig{
@@ -63,7 +65,7 @@ fn infer(root:&Path,pcm:&[f32],threads:usize,expected:usize)->Result<Vec<Segment
             model:Some(path(root,&MODELS[1]).to_string_lossy().into_owned()),
             num_threads:threads,provider:Some("cpu".into()),..Default::default()
         },
-        clustering:FastClusteringConfig{num_clusters:if expected==0{-1}else{expected as i32},threshold:0.5},
+        clustering:FastClusteringConfig{num_clusters:if expected==0{-1}else{expected as i32},threshold:threshold.clamp(0.45,0.85)},
         // Keep brief replies and do not bridge across short speaker changes.
         min_duration_on:0.15,min_duration_off:0.10,
     };
@@ -100,23 +102,24 @@ fn read_pcm(p:&Path)->Result<Vec<f32>>{
 }
 // A self-contained subprocess keeps ONNX failures isolated from the GUI and can be cancelled.
 pub fn worker(args:&[std::ffi::OsString])->i32 {
-    if args.len()!=5{return 2;}
+    if args.len()!=6{return 2;}
     let root=Path::new(&args[0]);let pcm=Path::new(&args[1]);let output=Path::new(&args[2]);
     let threads=args[3].to_string_lossy().parse::<usize>().unwrap_or(4);
     let expected=args[4].to_string_lossy().parse::<usize>().unwrap_or(0).min(50);
-    let result=read_pcm(pcm).and_then(|samples|infer(root,&samples,threads,expected));
+    let threshold=args[5].to_string_lossy().parse::<f32>().ok().filter(|x|x.is_finite()).unwrap_or(DEFAULT_THRESHOLD);
+    let result=read_pcm(pcm).and_then(|samples|infer(root,&samples,threads,expected,threshold));
     match serde_json::to_vec(&result).map_err(|e|e.to_string()).and_then(|v|fs::write(output,v).map_err(|e|e.to_string())){
         Ok(())=>0,Err(_)=>3
     }
 }
 struct ChildGuard(Child);
 impl Drop for ChildGuard{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
-pub fn analyze(root:&Path,pcm:&Path,output:&Path,threads:usize,expected:usize,stop:&AtomicBool)->Result<Vec<Segment>>{
+pub fn analyze(root:&Path,pcm:&Path,output:&Path,threads:usize,expected:usize,threshold:f32,stop:&AtomicBool)->Result<Vec<Segment>>{
     models::cancelled(stop)?;
     let exe=std::env::current_exe().map_err(|e|e.to_string())?;
     let mut c=Command::new(exe);
     #[cfg(windows)] {use std::os::windows::process::CommandExt;c.creation_flags(0x08000000);}
-    c.arg("--diarize-worker").arg(root).arg(pcm).arg(output).arg(threads.to_string()).arg(expected.to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    c.arg("--diarize-worker").arg(root).arg(pcm).arg(output).arg(threads.to_string()).arg(expected.to_string()).arg(threshold.to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child=ChildGuard(c.spawn().map_err(|e|format!("Speaker detection launch: {e}"))?);
     loop{
         models::cancelled(stop)?;
@@ -174,9 +177,13 @@ mod tests{
         assert!(n>100_000);
         let wave=sherpa_onnx::Wave::read(&wav.to_string_lossy()).expect("multi-speaker sample");
         assert_eq!(wave.sample_rate(),16000);
-        let result=infer(dir.path(),wave.samples(),2,0).unwrap();
+        let result=infer(dir.path(),wave.samples(),2,0,DEFAULT_THRESHOLD).unwrap();
         let ids:std::collections::HashSet<_>=result.iter().map(|s|s.speaker).collect();
         println!("Detected {} speakers in {} segments",ids.len(),result.len());
         assert!(ids.len()>=2,"must distinguish multiple speakers");
+        let fixed=infer(dir.path(),wave.samples(),2,4,DEFAULT_THRESHOLD).unwrap();
+        let fixed_ids:std::collections::HashSet<_>=fixed.iter().map(|s|s.speaker).collect();
+        println!("Manual count: {} speakers in {} segments",fixed_ids.len(),fixed.len());
+        assert_eq!(fixed_ids.len(),4,"Known speaker count should yield all four speakers");
     }
 }
