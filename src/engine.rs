@@ -1,0 +1,171 @@
+use crate::{models::{self,Result},subtitles};
+use serde_json::Value;
+use std::{ffi::OsStr,io::Read,path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{Arc,atomic::AtomicBool,mpsc::Sender}};
+use tinyasr::{Files,Models,Transcription,Word,lid};
+use tinytranslate::{SharedCore,Translator,TranslateOptions};
+
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+pub enum Language{Auto,English,Russian}
+impl Language{pub const ALL:[Self;3]=[Self::Auto,Self::English,Self::Russian];pub fn label(self)->&'static str{match self{Self::Auto=>"Auto detect",Self::English=>"English",Self::Russian=>"Russian"}}}
+#[derive(Clone,Debug)]
+pub struct Track {pub label:String,pub language:String}
+#[derive(Clone,Debug)]
+pub struct Video {pub duration:f32,pub tracks:Vec<Track>}
+#[derive(Clone,Debug)]
+pub struct Job {pub id:usize,pub file:PathBuf,pub video:Video,pub track:usize,pub lang:Language}
+#[derive(Clone)]
+pub struct Settings{pub models:PathBuf,pub threads:usize,pub formats:Vec<String>,pub informal:bool}
+#[derive(Clone,Debug)]
+pub enum Event{
+    Job{ id:usize,stage:&'static str,progress:f32,detail:String,outputs:Option<Vec<PathBuf>> },
+    Model{progress:f32,detail:String},
+    Complete,
+}
+fn job(tx:&Sender<Event>,id:usize,stage:&'static str,progress:f32,detail:impl Into<String>,outputs:Option<Vec<PathBuf>>){
+    let _=tx.send(Event::Job{id,stage,progress,detail:detail.into(),outputs});
+}
+pub fn command(program:&str)->Command{
+    let mut c=Command::new(program);
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(0x08000000); }
+    c
+}
+fn media_command(program:&str)->Command{
+    // Respect user PATH; also support portable ffmpeg binaries next to TinySubtitle.exe.
+    let exe=std::env::current_exe().ok().and_then(|p|p.parent().map(|d|d.join(format!("{program}.exe"))));
+    let mut c=if let Some(p)=exe.filter(|p|p.is_file()){Command::new(p)}else{Command::new(program)};
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(0x08000000); }
+    c
+}
+pub fn ffmpeg_ready()->bool{
+    ["ffmpeg","ffprobe"].into_iter().all(|p|media_command(p).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s|s.success()).unwrap_or(false))
+}
+pub fn probe(path:&Path)->Result<Video>{
+    let out=media_command("ffprobe").args(["-v","error","-show_format","-show_streams","-of","json"]).arg(path).output().map_err(|e|format!("FFprobe: {e}"))?;
+    if !out.status.success(){return Err(format!("FFprobe: {}",String::from_utf8_lossy(&out.stderr)));}
+    let data:Value=serde_json::from_slice(&out.stdout).map_err(|e|e.to_string())?;
+    let duration=data["format"]["duration"].as_str().and_then(|x|x.parse::<f32>().ok()).filter(|x|x.is_finite()).unwrap_or(0.0);
+    let tracks:Vec<_>=data["streams"].as_array().into_iter().flatten().filter(|s|s["codec_type"].as_str()==Some("audio")).enumerate().map(|(i,s)|{
+        let lang=s["tags"]["language"].as_str().unwrap_or("unknown");
+        let title=s["tags"]["title"].as_str().unwrap_or("");
+        let codec=s["codec_name"].as_str().unwrap_or("");
+        let channels=s["channels"].as_u64().unwrap_or(0);
+        Track{label:format!("{}  ·  {}  {}  {}ch  {}",i+1,lang.to_uppercase(),codec,channels,title),language:lang.to_owned()}
+    }).collect();
+    if tracks.is_empty(){return Err("No audio tracks found".into());}
+    Ok(Video{duration,tracks})
+}
+struct ChildGuard(Child);
+impl Drop for ChildGuard{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+fn audio(path:&Path,track:usize,seconds:Option<u32>,stop:&AtomicBool,mut chunk:impl FnMut(&[f32])->Result<()>)->Result<f32>{
+    let mut cmd=media_command("ffmpeg");cmd.args(["-nostdin","-hide_banner","-loglevel","error","-i"]).arg(path).args(["-map",&format!("0:a:{track}")]);
+    if let Some(s)=seconds{cmd.args(["-t",&s.to_string()]);}
+    cmd.args(["-vn","-sn","-dn","-af","aresample=16000:async=1:first_pts=0","-ac","1","-ar","16000","-c:a","pcm_f32le","-f","f32le","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child=ChildGuard(cmd.spawn().map_err(|e|format!("FFmpeg: {e}"))?);
+    let mut stdout=child.0.stdout.take().ok_or("FFmpeg audio pipe missing")?;
+    let mut buf=[0u8;65536];let mut carry=Vec::<u8>::with_capacity(320000);let mut samples=0usize;
+    loop{
+        models::cancelled(stop)?;
+        let n=stdout.read(&mut buf).map_err(|e|e.to_string())?;
+        if n==0{break;}
+        carry.extend_from_slice(&buf[..n]);
+        while carry.len()>=320000{
+            let pcm:Vec<_>=carry[..320000].chunks_exact(4).map(|x|f32::from_le_bytes([x[0],x[1],x[2],x[3]])).collect();samples+=pcm.len();chunk(&pcm)?;carry.drain(..320000);
+            models::cancelled(stop)?;
+        }
+    }
+    if carry.len()%4!=0{return Err("Incomplete PCM sample".into());}
+    if !carry.is_empty(){let pcm:Vec<_>=carry.chunks_exact(4).map(|x|f32::from_le_bytes([x[0],x[1],x[2],x[3]])).collect();samples+=pcm.len();chunk(&pcm)?;}
+    let status=child.0.wait().map_err(|e|e.to_string())?;
+    if !status.success(){return Err(format!("FFmpeg exited with {status}"));}
+    Ok(samples as f32/16000.0)
+}
+pub fn prepare(settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>){
+    let count=models::ASSETS.len();
+    let result=(||->Result<()>{
+        for(i,a)in models::ASSETS.iter().enumerate(){
+            let _=models::ensure(&settings.models,a,&stop,|p|{let _=tx.send(Event::Model{progress:(i as f32+p)/count as f32,detail:format!("{} · {}/{}",a.name,i+1,count)});})?;
+        }
+        Ok(())
+    })();
+    let _=tx.send(Event::Model{progress:if result.is_ok(){1.0}else{0.0},detail:result.map(|_|"All models verified".to_owned()).unwrap_or_else(|e|e)});
+    let _=tx.send(Event::Complete);
+}
+pub fn run(jobs:Vec<Job>,settings:Settings,stop:Arc<AtomicBool>,tx:Sender<Event>){
+    let mut asr:Option<Models>=None;let mut lid_model:Option<lid::Model>=None;
+    let mut core:Option<Arc<SharedCore>>=None;let mut translator:Option<(String,Translator)>=None;
+    let mut vad:Vec<u8>=Vec::new();
+    let root=&settings.models;
+    let threads=settings.threads.max(1);
+    for j in jobs{
+        let mut outputs=Vec::new();
+        let result=(||->Result<()>{
+            models::cancelled(&stop)?;
+            job(&tx,j.id,"Loading",0.01,"Loading native TinyASR",None);
+            if asr.is_none(){
+                let a=models::unpack(root,"tinyasr","en-ru-uk.tzf",&stop)?;
+                vad=models::unpack(root,"tinyasr","silero_vad.onnx",&stop)?;
+                let mut m=Models::load(Files{asr:&a,vad:&vad}).map_err(str::to_owned)?;
+                m.set_threads(threads);asr=Some(m);
+            }
+            let lang=match j.lang{
+                Language::English=>"en".to_owned(),Language::Russian=>"ru".to_owned(),
+                Language::Auto=>{
+                    job(&tx,j.id,"Detecting",0.03,"Identifying spoken language",None);
+                    if lid_model.is_none(){
+                        let bytes=models::unpack(root,"tinyasr","tinylid.bin",&stop)?;
+                        let mut l=lid::Model::from_bytes(&bytes).map_err(str::to_owned)?;
+                        l.set_vad(&vad).map_err(str::to_owned)?;l.set_threads(threads);lid_model=Some(l);
+                    }
+                    let mut sample=Vec::<f32>::new();
+                    audio(&j.file,j.track,Some(90),&stop,|pcm|{sample.extend_from_slice(pcm);Ok(())})?;
+                    let (code,prob)=lid_model.as_ref().unwrap().detect(&sample,&["en","ru"]).ok_or("Language not detected. Pick English or Russian.")?;
+                    if prob<0.55{return Err("Language uncertain. Pick English or Russian and retry.".into());}
+                    code
+                }
+            };
+            let mut stream=Transcription::new(asr.as_ref().unwrap(),&lang,4)?;
+            let mut words:Vec<Word>=Vec::new();
+            job(&tx,j.id,"Transcribing",0.05,format!("Recognizing {lang} speech"),None);
+            let secs=audio(&j.file,j.track,None,&stop,|pcm|{
+                stream.push(pcm);
+                for part in stream.by_ref(){models::cancelled(&stop)?;words.extend(part);}
+                let pos=stream.position();let f=if j.video.duration>0.0{(pos/j.video.duration).clamp(0.,1.)}else{0.};
+                job(&tx,j.id,"Transcribing",0.05+0.52*f,format!("{:.0}s decoded · {} words",pos,words.len()),None);Ok(())
+            })?;
+            stream.finish();for part in stream.by_ref(){models::cancelled(&stop)?;words.extend(part);}
+            let cues=subtitles::cues(&words,secs);
+            if cues.is_empty(){return Err("No speech recognized. Check audio track and language.".into());}
+            models::cancelled(&stop)?;
+            outputs.extend(subtitles::save(&j.file,&lang,&cues,&settings.formats)?);
+            job(&tx,j.id,"Translating",0.59,"Preparing native TinyTranslate",Some(outputs.clone()));
+            if core.is_none(){let bytes=models::unpack(root,"tinytranslate","core.ttpack",&stop)?;core=Some(Arc::new(SharedCore::from_bytes(&bytes)?));}
+            if translator.as_ref().map(|(l,_)|l!=&lang).unwrap_or(true){
+                let packs=[format!("{lang}.ttpack"),format!("{lang}_in.ttpack"),"fa.ttpack".into(),"fa_out.ttpack".into()];
+                let mut data=Vec::new();for p in packs { data.push(models::unpack(root,"tinytranslate",&p,&stop)?); }
+                let mut t=Translator::from_shared_and_bytes(core.as_ref().unwrap().clone(),&data[0],&data[1],&data[2],&data[3])?;
+                t.set_threads(threads);translator=Some((lang.clone(),t));
+            }
+            let t=&translator.as_ref().unwrap().1;let total=cues.len();let mut translated=Vec::with_capacity(total);
+            for (i,cue) in cues.into_iter().enumerate(){
+                models::cancelled(&stop)?;
+                let s=t.translate_with_options(&cue.text,TranslateOptions{beam:4,ctrl_mask:if settings.informal{2}else{0},..Default::default()});
+                let text=s.split_whitespace().collect::<Vec<_>>().join(" ").replace('ي',"ی").replace('ك',"ک");
+                if text.is_empty(){return Err(format!("Empty translation at cue {}. Original subtitle saved.",i+1));}
+                translated.push(subtitles::Cue{text,..cue});
+                job(&tx,j.id,"Translating",0.59+0.38*(i+1) as f32/total as f32,format!("{} / {} subtitle lines",i+1,total),None);
+            }
+            models::cancelled(&stop)?;job(&tx,j.id,"Saving",0.98,"Saving SRT / ASS",None);
+            outputs.extend(subtitles::save(&j.file,"fa",&translated,&settings.formats)?);
+            Ok(())
+        })();
+        match result{
+            Ok(())=>job(&tx,j.id,"Done",1.0,"Subtitles saved next to the video",Some(outputs)),
+            Err(e)=>job(&tx,j.id,if e=="Cancelled"{"Cancelled"}else{"Failed"},0.0,e,Some(outputs)),
+        }
+    }
+    let _=tx.send(Event::Complete);
+}
+pub fn is_media(path:&Path)->bool{
+    let ext=path.extension().and_then(OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(),"mkv"|"mp4"|"mov"|"avi"|"m4v"|"webm"|"ts"|"m2ts"|"mp3"|"wav"|"flac"|"m4a"|"aac"|"wmv"|"mpg"|"mpeg"|"ogg"|"opus")
+}

@@ -1,0 +1,70 @@
+name: Build Windows
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: Checkout application
+        uses: actions/checkout@v4
+      - name: Checkout TinyASR source
+        uses: actions/checkout@v4
+        with:
+          repository: dkaraush/tinyasr
+          ref: c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          path: vendor/tinyasr
+          sparse-checkout: |
+            /src/
+            /include/
+            /Cargo.toml
+            /README.md
+            /LICENSE
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Checkout TinyTranslate source
+        uses: actions/checkout@v4
+        with:
+          repository: dkaraush/tinytranslate
+          ref: 7a5531ca12c0712394664dd7dc9f94d888c9a6c5
+          path: vendor/tinytranslate
+          sparse-checkout: |
+            /src/
+            /include/
+            /Cargo.toml
+            /README.md
+            /LICENSE
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup update stable; rustup default stable
+      - name: Test subtitle naming and backups
+        run: cargo test --release
+      - name: Compile native executable
+        run: cargo build --release
+      - name: Package portable EXE
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist
+          Copy-Item target/release/tinysubtitle.exe dist/TinySubtitle.exe
+          Copy-Item README.md dist/README.md
+          Copy-Item vendor/tinyasr/LICENSE dist/LICENSE-TinyASR.txt
+          Copy-Item vendor/tinytranslate/LICENSE dist/LICENSE-TinyTranslate.txt
+      - name: Create Windows installer
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc installer/TinySubtitle.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows installer and portable application
+        uses: actions/upload-artifact@v4
+        with:
+          name: TinySubtitle-Windows-x64
+          path: dist/
+          if-no-files-found: error
